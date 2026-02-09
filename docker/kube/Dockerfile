@@ -7,9 +7,9 @@ RUN set -eux\
 #         composer dump-autoload -n --optimize --classmap-authoritative; \
 #         rm -rf .build/
 
-# ---------- Stage 2: Runtime (NGINX Unit + PHP 8.4) ----------
+# ---------- Stage 2: PHP build (compile extensions) ----------
 # Tip: adjust tag to whatever Unit PHP 8.4 tag you use in your registry (e.g. unit:1.34.2-php8.4)
-FROM unit:php8.4
+FROM unit:php8.4 AS php-builder
 
 ENV MAKEFLAGS="-j8"
 
@@ -48,6 +48,36 @@ RUN set -eux; \
         apcu-${APCU_VERSION}; \
         docker-php-ext-enable igbinary redis grpc protobuf apcu
 
+
+# ---------- Stage 3: Runtime (NGINX Unit + PHP 8.4) ----------
+FROM unit:php8.4
+
+ENV MAKEFLAGS="-j8"
+
+# Bring in the compiled PHP and extensions from the build stage
+COPY --from=php-builder /usr/local /usr/local
+
+# App code
+WORKDIR /var/www/html
+COPY --from=composer /app /var/www/html
+
+# Runtime hardening: purge build toolchains and upgrade core runtime libs, then clean APT lists
+RUN set -eux; \
+    apt-get update; \
+    DEBIAN_FRONTEND=noninteractive apt-get purge -y --auto-remove \
+      binutils binutils-common binutils-aarch64-linux-gnu binutils-x86-64-linux-gnu \
+      gcc gcc-12 g++ g++-12 cpp cpp-12 \
+      dpkg-dev make patch m4 git perl perl-base perl-modules \
+      re2c zip unzip autoconf build-essential pkg-config || true; \
+    DEBIAN_FRONTEND=noninteractive apt-get install -y --only-upgrade \
+      openssl libssl3 \
+      curl libcurl4 libcurl3-gnutls \
+      gpgv \
+      libpam0g libpam-modules libpam-modules-bin libpam-runtime \
+      libc6 libc-bin libc-dev-bin \
+      libxml2 libxml2-dev libsqlite3-0 libsodium23 || true; \
+    rm -rf /var/lib/apt/lists/*
+
 # PHP INI (keeps your current tuning, incl. the GRPC stack-size workaround)
 RUN set -eux; \
         { \
@@ -60,10 +90,6 @@ RUN set -eux; \
         echo 'realpath_cache_ttl=600'; \
         } > /usr/local/etc/php/conf.d/zzz-opcache.ini; \
         echo 'zend.max_allowed_stack_size=-1' > /usr/local/etc/php/conf.d/zend.ini
-
-# App code
-WORKDIR /var/www/html
-COPY --from=composer /app /var/www/html
 
 # Unit config: drop this file into /docker-entrypoint.d so it’s auto-applied at start
 COPY unit.json /docker-entrypoint.ed/config.json
